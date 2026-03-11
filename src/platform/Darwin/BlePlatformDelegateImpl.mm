@@ -131,20 +131,29 @@ namespace DeviceLayer {
             NSData * data = [NSData dataWithBytes:pBuf->Start() length:pBuf->DataLength()]; // copies data, pBuf can be freed
 
             // Determine write type based on what the device's C1 characteristic actually supports.
-            // Some devices (e.g. Sunricher) advertise only CBCharacteristicPropertyWriteWithoutResponse
-            // (0x04) and NOT CBCharacteristicPropertyWrite (0x08). Forcing WriteWithResponse on such a
-            // device causes iOS to immediately fire peripheral:didWriteValueForCharacteristic:error: with
-            // CBErrorDomain Code=8 ("The specified UUID is not allowed for this operation") without
-            // sending any BLE packet, which terminates PASE before it can even start.
+            // IMPORTANT: Prefer WriteWithoutResponse over WriteWithResponse when both are available.
+            //
+            // With kCBOptionUsecase=271 (required on iOS 17+ for Matter BLE commissioning), iOS
+            // intercepts GATT operations and BLOCKS WriteWithResponse writes to C1, firing
+            // peripheral:didWriteValueForCharacteristic:error: with a non-nil ATT error which
+            // terminates the PASE session. WriteWithoutResponse is the correct path — iOS allows
+            // it through, and the CHIP PASE state machine gets its HandleWriteConfirmation via
+            // the synthetic notifyWriteConfirmationForCharacteristic: callback below.
+            //
+            // Additionally, some devices (e.g. Sunricher) only advertise WriteWithoutResponse
+            // and NOT WriteWithResponse. Forcing WriteWithResponse caused CBErrorDomain Code=8
+            // ("The specified UUID is not allowed for this operation") before kCBOptionUsecase=271.
             BOOL supportsWriteWithResponse = (characteristic.properties & CBCharacteristicPropertyWrite) != 0;
             BOOL supportsWriteWithoutResponse = (characteristic.properties & CBCharacteristicPropertyWriteWithoutResponse) != 0;
 
             CBCharacteristicWriteType writeType;
-            if (supportsWriteWithResponse) {
-                writeType = CBCharacteristicWriteWithResponse;
-            } else if (supportsWriteWithoutResponse) {
+            if (supportsWriteWithoutResponse) {
                 writeType = CBCharacteristicWriteWithoutResponse;
-                ChipLogProgress(Ble, "C1 characteristic supports WriteWithoutResponse only (properties=0x%02X) — using WriteWithoutResponse",
+                ChipLogProgress(Ble, "C1 characteristic using WriteWithoutResponse (properties=0x%02X)",
+                    (unsigned int) characteristic.properties);
+            } else if (supportsWriteWithResponse) {
+                writeType = CBCharacteristicWriteWithResponse;
+                ChipLogProgress(Ble, "C1 characteristic using WriteWithResponse only (properties=0x%02X) — WriteWithoutResponse not available",
                     (unsigned int) characteristic.properties);
             } else {
                 ChipLogError(Ble, "C1 characteristic supports neither Write nor WriteWithoutResponse (properties=0x%02X)",

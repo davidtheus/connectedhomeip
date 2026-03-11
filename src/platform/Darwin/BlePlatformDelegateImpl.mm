@@ -27,6 +27,7 @@
 
 #include <ble/Ble.h>
 #include <lib/support/logging/CHIPLogging.h>
+#include <platform/CHIPDeviceLayer.h>
 #include <platform/Darwin/BlePlatformDelegateImpl.h>
 #include <platform/Darwin/BleUtils.h>
 
@@ -34,6 +35,16 @@
 
 using namespace chip::Ble;
 using chip::System::PacketBufferHandle;
+
+// Forward declaration of the synthetic write-confirmation helper added to MTRBleConnection
+// in BleConnectionDelegateImpl.mm. Declared here as an informal NSObject category so ARC
+// can correctly type-check the call in SendWriteRequest without pulling in the full
+// BleConnectionDelegateImpl header. Calling -notifyWriteConfirmationForCharacteristic:
+// on any object that does not implement it is guarded by -respondsToSelector:.
+@interface NSObject (BleWriteConfirmationSupport)
+- (void)notifyWriteConfirmationForCharacteristic:(CBCharacteristic *)characteristic
+                                      peripheral:(CBPeripheral *)peripheral;
+@end
 
 namespace chip {
 namespace DeviceLayer {
@@ -118,7 +129,47 @@ namespace DeviceLayer {
             CBCharacteristic * characteristic = FindCharacteristic(peripheral, svcId, charId);
             VerifyOrReturnError(characteristic != nil && !pBuf.IsNull(), BLE_ERROR_GATT_WRITE_FAILED);
             NSData * data = [NSData dataWithBytes:pBuf->Start() length:pBuf->DataLength()]; // copies data, pBuf can be freed
-            [peripheral writeValue:data forCharacteristic:characteristic type:CBCharacteristicWriteWithResponse];
+
+            // Determine write type based on what the device's C1 characteristic actually supports.
+            // Some devices (e.g. Sunricher) advertise only CBCharacteristicPropertyWriteWithoutResponse
+            // (0x04) and NOT CBCharacteristicPropertyWrite (0x08). Forcing WriteWithResponse on such a
+            // device causes iOS to immediately fire peripheral:didWriteValueForCharacteristic:error: with
+            // CBErrorDomain Code=8 ("The specified UUID is not allowed for this operation") without
+            // sending any BLE packet, which terminates PASE before it can even start.
+            BOOL supportsWriteWithResponse = (characteristic.properties & CBCharacteristicPropertyWrite) != 0;
+            BOOL supportsWriteWithoutResponse = (characteristic.properties & CBCharacteristicPropertyWriteWithoutResponse) != 0;
+
+            CBCharacteristicWriteType writeType;
+            if (supportsWriteWithResponse) {
+                writeType = CBCharacteristicWriteWithResponse;
+            } else if (supportsWriteWithoutResponse) {
+                writeType = CBCharacteristicWriteWithoutResponse;
+                ChipLogProgress(Ble, "C1 characteristic supports WriteWithoutResponse only (properties=0x%02X) — using WriteWithoutResponse",
+                    (unsigned int) characteristic.properties);
+            } else {
+                ChipLogError(Ble, "C1 characteristic supports neither Write nor WriteWithoutResponse (properties=0x%02X)",
+                    (unsigned int) characteristic.properties);
+                return BLE_ERROR_GATT_WRITE_FAILED;
+            }
+
+            [peripheral writeValue:data forCharacteristic:characteristic type:writeType];
+
+            // For WriteWithoutResponse, iOS does NOT call peripheral:didWriteValueForCharacteristic:error:.
+            // The CHIP PASE state machine requires HandleWriteConfirmation before it processes the
+            // response arriving on C2 (notify). Synthesize the confirmation asynchronously — after
+            // SendWriteRequest returns — so the CHIP state machine can advance to "awaiting response"
+            // by the time the callback fires.
+            if (writeType == CBCharacteristicWriteWithoutResponse) {
+                id delegate = peripheral.delegate;
+                CBCharacteristic * capturedChar = characteristic;
+                CBPeripheral * capturedPeripheral = peripheral;
+                dispatch_async(chip::DeviceLayer::PlatformMgrImpl().GetWorkQueue(), ^{
+                    if ([delegate respondsToSelector:@selector(notifyWriteConfirmationForCharacteristic:peripheral:)]) {
+                        [delegate notifyWriteConfirmationForCharacteristic:capturedChar peripheral:capturedPeripheral];
+                    }
+                });
+            }
+
             return CHIP_NO_ERROR;
         }
 

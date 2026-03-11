@@ -542,6 +542,28 @@ namespace DeviceLayer {
     }
 }
 
+/// Synthesize a write confirmation for a WriteWithoutResponse characteristic write.
+///
+/// iOS does not call peripheral:didWriteValueForCharacteristic:error: for writes issued
+/// with CBCharacteristicWriteWithoutResponse. The CHIP PASE state machine requires
+/// HandleWriteConfirmation to be called before it can process the device's response
+/// arriving on C2 (notify). BlePlatformDelegateImpl::SendWriteRequest dispatches this
+/// method asynchronously on the CHIP work queue after issuing the write, so the state
+/// machine has already returned from SendWriteRequest and advanced to "awaiting
+/// confirmation" by the time this fires.
+- (void)notifyWriteConfirmationForCharacteristic:(CBCharacteristic *)characteristic
+                                      peripheral:(CBPeripheral *)peripheral
+{
+    assertChipStackLockedByCurrentThread();
+    if (_bleLayer == nullptr) {
+        return;
+    }
+    ChipLogDetail(Ble, "Synthesizing write confirmation for WriteWithoutResponse on C1");
+    ChipBleUUID svcId = BleUUIDFromCBUUD(characteristic.service.UUID);
+    ChipBleUUID charId = BleUUIDFromCBUUD(characteristic.UUID);
+    _bleLayer->HandleWriteConfirmation(BleConnObjectFromCBPeripheral(peripheral), &svcId, &charId);
+}
+
 - (void)peripheral:(CBPeripheral *)peripheral
     didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)characteristic
                                           error:(NSError *)error
@@ -567,9 +589,24 @@ namespace DeviceLayer {
             // we're still notifying, so we must failed the unsubscription
             _bleLayer->HandleConnectionError(BleConnObjectFromCBPeripheral(peripheral), BLE_ERROR_GATT_UNSUBSCRIBE_FAILED);
         } else {
-            // we're not notifying, so we must failed the subscription
-            MATTER_LOG_METRIC(kMetricBLEUpdateNotificationStateForChrFailed, BLE_ERROR_GATT_SUBSCRIBE_FAILED);
-            _bleLayer->HandleConnectionError(BleConnObjectFromCBPeripheral(peripheral), BLE_ERROR_GATT_SUBSCRIBE_FAILED);
+            // When kCBOptionUsecase=271, iOS manages C2 CCCD internally and returns
+            // CBATTError "Request Not Supported" (code 6) for our manual setNotifyValue:YES.
+            // Treat this as a successful subscribe — iOS still delivers C2 notifications
+            // via peripheral:didUpdateValueForCharacteristic:, so the PASE state machine
+            // can proceed normally.
+            BOOL iosHandledC2Internally = ([error.domain isEqualToString:CBATTErrorDomain] &&
+                error.code == CBATTErrorRequestNotSupported);
+            if (iosHandledC2Internally) {
+                ChipLogProgress(Ble,
+                    "C2 CCCD subscribe returned 'Request Not Supported' — iOS managing C2 internally, treating as success");
+                ChipBleUUID svcId = BleUUIDFromCBUUD(characteristic.service.UUID);
+                ChipBleUUID charId = BleUUIDFromCBUUD(characteristic.UUID);
+                _bleLayer->HandleSubscribeComplete(BleConnObjectFromCBPeripheral(peripheral), &svcId, &charId);
+            } else {
+                // we're not notifying, so we must failed the subscription
+                MATTER_LOG_METRIC(kMetricBLEUpdateNotificationStateForChrFailed, BLE_ERROR_GATT_SUBSCRIBE_FAILED);
+                _bleLayer->HandleConnectionError(BleConnObjectFromCBPeripheral(peripheral), BLE_ERROR_GATT_SUBSCRIBE_FAILED);
+            }
         }
     }
 }
